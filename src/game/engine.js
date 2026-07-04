@@ -806,6 +806,17 @@ export class EggDefense {
   }
 
   // ---------------- draw ----------------
+  // Cosmetic heights for the pseudo-3D pass: predators hop as they scramble,
+  // boulders arc through the air. Purely visual — hitboxes stay on the ground.
+  hopOf(s) {
+    if (s.type === "boss" || s.type === "brute") return 0; // the big ones lumber
+    return Math.abs(Math.sin(s.phase * 0.55)) * s.r * 0.22;
+  }
+  lobOf(b) {
+    const prog = Math.min(1, Math.max(0, 1 - b.life / 1.2));
+    return Math.sin(prog * Math.PI) * 13;
+  }
+
   draw() {
     const { ctx, canvas } = this;
     const c = this.center;
@@ -917,16 +928,22 @@ export class EggDefense {
       }
     }
 
-    // Ground shadows give the raptors + boulders a sense of height.
+    // Ground shadows give the raptors + boulders a sense of height. Shadows
+    // stay pinned to the ground while the sprites hop/arc above them — the
+    // cheapest 3D there is.
     ctx.fillStyle = "rgba(0,0,0,0.30)";
     for (const s of this.sperms) {
+      const hop = this.hopOf(s);
+      const sq = 1 - (hop / (s.r || 1)) * 0.5;
       ctx.beginPath();
-      ctx.ellipse(s.x, s.y + s.r * 0.7, s.r * 0.95, s.r * 0.42, 0, 0, TAU);
+      ctx.ellipse(s.x, s.y + s.r * 0.7, s.r * 0.95 * sq, s.r * 0.42 * sq, 0, 0, TAU);
       ctx.fill();
     }
     for (const b of this.bullets) {
+      const h = this.lobOf(b);
+      const sq = 1 - h / 40;
       ctx.beginPath();
-      ctx.ellipse(b.x, b.y + b.r * 0.9, b.r * 1.1, b.r * 0.5, 0, 0, TAU);
+      ctx.ellipse(b.x, b.y + b.r * 0.9, b.r * 1.1 * sq, b.r * 0.5 * sq, 0, 0, TAU);
       ctx.fill();
     }
 
@@ -945,13 +962,15 @@ export class EggDefense {
     }
 
     for (const b of this.bullets) {
-      // Hurled boulders.
+      // Hurled boulders, arcing through the air (cosmetic lob — the collision
+      // still happens at the ground position).
+      const by = b.y - this.lobOf(b);
       ctx.beginPath();
-      ctx.arc(b.x, b.y, b.r, 0, TAU);
+      ctx.arc(b.x, by, b.r, 0, TAU);
       ctx.fillStyle = "#b9a47e";
       ctx.fill();
       ctx.beginPath();
-      ctx.arc(b.x - b.r * 0.25, b.y - b.r * 0.25, b.r * 0.45, 0, TAU);
+      ctx.arc(b.x - b.r * 0.25, by - b.r * 0.25, b.r * 0.45, 0, TAU);
       ctx.fillStyle = "#e9ddc4";
       ctx.fill();
     }
@@ -1223,7 +1242,7 @@ export class EggDefense {
     const { ctx } = this;
     const r = s.r;
     ctx.save();
-    ctx.translate(s.x, s.y);
+    ctx.translate(s.x, s.y - this.hopOf(s));
     ctx.rotate(s.angle);
 
     const body = s.hitFlash > 0 ? "#fff3df" : s.color;

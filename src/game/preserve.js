@@ -1,8 +1,12 @@
 // PreserveScene — a cozy build-your-own prehistoric diorama. The player spends
 // DNA to place flora, terrain and dinosaurs on a daytime Cretaceous landscape,
 // then drags them around. Items are stored in normalised (0..1) coords so a
-// preserve looks the same at any window size. Rendering is sorted back-to-front
-// for a sense of depth.
+// preserve looks the same at any window size.
+//
+// The scene fakes 3D on a 2D canvas: a perspective ground plane with contour
+// rows and grass tufts, parallax hill layers that sway with the mouse,
+// atmospheric haze that washes out distant items, depth-scaled sprites sorted
+// back-to-front, and soft gradient contact shadows under everything.
 
 const TAU = Math.PI * 2;
 
@@ -45,11 +49,11 @@ const FEED = 0.09; // how close it must be to drink/eat
 
 // Biome palettes + their signature background feature.
 export const SCENERIES = {
-  jungle: { g0: "#7fb255", g1: "#4c7a34", hill: "#9cc06a", accent: "volcano", amb: null },
-  volcanic: { g0: "#6a4a3a", g1: "#2a1a14", hill: "#5a4030", accent: "lava", amb: "ash" },
-  swamp: { g0: "#5f6a42", g1: "#2f3a26", hill: "#566a45", accent: "water", amb: "fog" },
-  desert: { g0: "#e6c688", g1: "#c79a4e", hill: "#d8b46a", accent: "dunes", amb: null },
-  tundra: { g0: "#e6eef4", g1: "#a9c0cf", hill: "#cddde8", accent: "pines", amb: "snow" },
+  jungle: { g0: "#7fb255", g1: "#4c7a34", hill: "#9cc06a", accent: "volcano", amb: null, tuft: "#3d6428", flies: true },
+  volcanic: { g0: "#6a4a3a", g1: "#2a1a14", hill: "#5a4030", accent: "lava", amb: "ash", tuft: "#1f1410", flies: false },
+  swamp: { g0: "#5f6a42", g1: "#2f3a26", hill: "#566a45", accent: "water", amb: "fog", tuft: "#242e1c", flies: true },
+  desert: { g0: "#e6c688", g1: "#c79a4e", hill: "#d8b46a", accent: "dunes", amb: null, tuft: "#a67c34", flies: false },
+  tundra: { g0: "#e6eef4", g1: "#a9c0cf", hill: "#cddde8", accent: "pines", amb: "snow", tuft: "#8fa8b8", flies: false },
 };
 
 export class PreserveScene {
@@ -63,11 +67,13 @@ export class PreserveScene {
     this.onSelect = onSelect;
     this.placingKey = null; // catalog key currently being placed
     this.selected = -1;
+    this.hover = -1;
     this.dragging = false;
     this.mouse = { x: 0, y: 0, inside: false };
     this.t = 0;
     this.clouds = [];
     this.amb = []; // ambient particles (ash / snow / fog)
+    this.par = { x: 0, y: 0 }; // smoothed parallax camera offset (from mouse)
 
     this.resize();
 
@@ -80,7 +86,16 @@ export class PreserveScene {
         const it = this.items[this.selected];
         it.x = this.clampX(this.mouse.x / this.w);
         it.y = this.clampY(this.mouse.y / this.h);
+      } else {
+        this.hover = this.placingKey ? -1 : this.hitTest(this.mouse.x, this.mouse.y);
       }
+      canvas.style.cursor = this.placingKey
+        ? "copy"
+        : this.dragging
+          ? "grabbing"
+          : this.hover >= 0
+            ? "grab"
+            : "default";
     };
     this._down = (e) => {
       this._move(e);
@@ -98,6 +113,17 @@ export class PreserveScene {
       this.selected = hit;
       this.onSelect?.(hit >= 0);
       this.dragging = hit >= 0;
+      if (hit >= 0) {
+        // Fold any wander offset into the home position so the sprite stays
+        // under the cursor instead of jumping when the drag starts.
+        const it = this.items[hit];
+        if (it.sim) {
+          it.x = this.clampX(it.x + it.sim.ox);
+          it.y = this.clampY(it.y + it.sim.oy);
+          it.sim.ox = 0;
+          it.sim.oy = 0;
+        }
+      }
     };
     this._up = () => {
       if (this.dragging) this.onChange?.(this.items);
@@ -109,12 +135,14 @@ export class PreserveScene {
         this.deleteSelected();
       }
     };
+    this._resize = () => this.resize();
 
     canvas.addEventListener("pointermove", this._move);
     canvas.addEventListener("pointerdown", this._down);
     window.addEventListener("pointerup", this._up);
     canvas.addEventListener("pointerleave", this._leave);
     window.addEventListener("keydown", this._key);
+    window.addEventListener("resize", this._resize);
   }
 
   setPlacing(key) {
@@ -123,6 +151,12 @@ export class PreserveScene {
       this.selected = -1;
       this.onSelect?.(false);
     }
+  }
+
+  clearSelection() {
+    this.selected = -1;
+    this.dragging = false;
+    this.onSelect?.(false);
   }
 
   setScenery(key) {
@@ -179,17 +213,24 @@ export class PreserveScene {
     return u * (0.5 + ((y - GROUND_TOP) / (GROUND_BOT - GROUND_TOP)) * 0.95);
   }
 
+  // Effective (drawn) position of an item, including any live wander offset.
+  posOf(it) {
+    const sim = it.sim;
+    return { ax: it.x + (sim ? sim.ox : 0), ay: it.y + (sim ? sim.oy : 0) };
+  }
+
   hitTest(px, py) {
-    // Topmost (last drawn) first.
+    // Topmost (last drawn) first — matched to the draw order, which sorts by
+    // the animated position so wandering dinos are clickable where they stand.
     const order = this.items
-      .map((it, i) => i)
-      .sort((a, b) => this.items[a].y - this.items[b].y);
+      .map((_, i) => i)
+      .sort((a, b) => this.posOf(this.items[a]).ay - this.posOf(this.items[b]).ay);
     for (let j = order.length - 1; j >= 0; j--) {
       const i = order[j];
-      const it = this.items[i];
-      const x = it.x * this.w;
-      const y = it.y * this.h;
-      const s = this.scaleFor(it.y);
+      const { ax, ay } = this.posOf(this.items[i]);
+      const x = ax * this.w;
+      const y = ay * this.h;
+      const s = this.scaleFor(ay);
       // Generous click box around the base.
       if (px > x - s * 0.7 && px < x + s * 0.7 && py > y - s * 1.4 && py < y + s * 0.3) {
         return i;
@@ -208,11 +249,31 @@ export class PreserveScene {
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.clouds = [];
     for (let i = 0; i < 4; i++) {
-      this.clouds.push({ x: Math.random() * this.w, y: this.h * (0.06 + Math.random() * 0.16), s: 30 + Math.random() * 50, v: 6 + Math.random() * 10 });
+      this.clouds.push({ x: Math.random() * this.w, y: this.h * (0.06 + Math.random() * 0.16), s: 30 + Math.random() * 50, v: 6 + Math.random() * 10, d: 0.4 + Math.random() * 0.6 });
     }
     this.stars = [];
     for (let i = 0; i < 80; i++) {
       this.stars.push({ x: Math.random(), y: Math.random() * 0.85, r: 0.3 + Math.random() * 1.2, p: Math.random() * TAU });
+    }
+    // Grass tufts / pebbles scattered on the ground plane (normalised coords,
+    // depth-scaled at draw time — they're what sells the receding floor).
+    this.tufts = [];
+    for (let i = 0; i < 110; i++) {
+      this.tufts.push({
+        x: Math.random(),
+        y: GROUND_TOP + 0.015 + Math.random() * (GROUND_BOT - GROUND_TOP),
+        ph: Math.random() * TAU,
+        kind: Math.random() < 0.75 ? 0 : 1, // 0 = tuft, 1 = pebble
+      });
+    }
+    // Fireflies for jungle/swamp nights.
+    this.flies = [];
+    for (let i = 0; i < 14; i++) {
+      this.flies.push({
+        x: Math.random(),
+        y: GROUND_TOP + Math.random() * 0.45,
+        ph: Math.random() * TAU,
+      });
     }
   }
 
@@ -228,6 +289,11 @@ export class PreserveScene {
         cl.x += cl.v * dt;
         if (cl.x - cl.s > this.w) cl.x = -cl.s;
       }
+      // Ease the parallax camera toward the cursor for a gentle 3D sway.
+      const tx = this.mouse.inside ? this.mouse.x / this.w - 0.5 : 0;
+      const ty = this.mouse.inside ? this.mouse.y / this.h - 0.5 : 0;
+      this.par.x += (tx - this.par.x) * Math.min(1, dt * 3);
+      this.par.y += (ty - this.par.y) * Math.min(1, dt * 3);
       this.updateAmbient(dt);
       this.updateLife(dt);
       this.draw();
@@ -249,6 +315,7 @@ export class PreserveScene {
     window.removeEventListener("pointerup", this._up);
     c.removeEventListener("pointerleave", this._leave);
     window.removeEventListener("keydown", this._key);
+    window.removeEventListener("resize", this._resize);
   }
 
   // ---------------- draw ----------------
@@ -281,8 +348,8 @@ export class PreserveScene {
       ctx.globalAlpha = 1;
     }
 
-    // Sun (day) or moon (night).
-    const sx = W * 0.8;
+    // Sun (day) or moon (night) — drifts a touch with the parallax camera.
+    const sx = W * 0.8 - this.par.x * W * 0.015;
     if (sky.sun != null) {
       const sy = horizon * (0.12 + sky.sun * 0.7);
       const sg = ctx.createRadialGradient(sx, sy, 0, sx, sy, 150);
@@ -306,13 +373,15 @@ export class PreserveScene {
       ctx.fill();
     }
 
-    // Clouds (thin out at night).
+    // Clouds (thin out at night), each on its own parallax depth.
     if (night < 0.85) {
       ctx.fillStyle = `rgba(255,255,255,${0.85 * (1 - night)})`;
-      for (const cl of this.clouds) this.cloud(cl.x, cl.y, cl.s);
+      for (const cl of this.clouds) {
+        this.cloud(cl.x - this.par.x * W * 0.02 * cl.d, cl.y - this.par.y * 8 * cl.d, cl.s);
+      }
     }
 
-    // Biome hills + signature backdrop feature.
+    // Biome hills + signature backdrop feature (parallax layers).
     this.drawScenery(horizon, night);
 
     // Ground in the biome's colours.
@@ -321,40 +390,129 @@ export class PreserveScene {
     gnd.addColorStop(1, sc.g1);
     ctx.fillStyle = gnd;
     ctx.fillRect(0, horizon, W, H - horizon);
-    ctx.fillStyle = "rgba(255,255,255,0.10)";
-    ctx.fillRect(0, horizon - 1, W, 3);
 
-    // Items, back to front.
+    // Perspective contour rows — spacing widens toward the viewer so the
+    // floor reads as a receding plane instead of a flat wall.
+    ctx.strokeStyle = "rgba(255,255,255,0.055)";
+    for (let i = 1; i <= 7; i++) {
+      const v = Math.pow(i / 7, 1.85);
+      const yy = horizon + v * (H - horizon);
+      ctx.lineWidth = 0.8 + v * 2;
+      ctx.beginPath();
+      ctx.moveTo(0, yy);
+      ctx.quadraticCurveTo(W / 2, yy + (H - horizon) * 0.03 * (1 - v), W, yy);
+      ctx.stroke();
+    }
+    // Side shading pulls the edges down into shadow — the "bowl" of the diorama.
+    const side = ctx.createLinearGradient(0, 0, W, 0);
+    side.addColorStop(0, "rgba(0,0,0,0.18)");
+    side.addColorStop(0.2, "rgba(0,0,0,0)");
+    side.addColorStop(0.8, "rgba(0,0,0,0)");
+    side.addColorStop(1, "rgba(0,0,0,0.18)");
+    ctx.fillStyle = side;
+    ctx.fillRect(0, horizon, W, H - horizon);
+
+    // Atmospheric haze hugging the horizon line.
+    const hz = ctx.createLinearGradient(0, horizon, 0, horizon + H * 0.15);
+    const hzA = 0.3 * (1 - night * 0.75);
+    hz.addColorStop(0, `rgba(222,232,240,${hzA})`);
+    hz.addColorStop(1, "rgba(222,232,240,0)");
+    ctx.fillStyle = hz;
+    ctx.fillRect(0, horizon, W, H * 0.15);
+
+    // Ground detail: tufts of grass / pebbles, depth-scaled + swaying.
+    for (const tf of this.tufts) {
+      const ts = this.scaleFor(tf.y) * 0.16;
+      const gx = tf.x * W;
+      const gy = tf.y * H;
+      const depth = (tf.y - GROUND_TOP) / (GROUND_BOT - GROUND_TOP);
+      ctx.globalAlpha = 0.35 + depth * 0.35;
+      if (tf.kind === 1) {
+        ctx.fillStyle = sc.tuft;
+        ctx.beginPath();
+        ctx.ellipse(gx, gy, ts * 0.4, ts * 0.22, 0, 0, TAU);
+        ctx.fill();
+      } else {
+        const swy = Math.sin(this.t * 1.3 + tf.ph) * 0.18;
+        ctx.strokeStyle = sc.tuft;
+        ctx.lineWidth = Math.max(1, ts * 0.14);
+        ctx.lineCap = "round";
+        for (let b = -1; b <= 1; b++) {
+          ctx.beginPath();
+          ctx.moveTo(gx, gy);
+          ctx.quadraticCurveTo(
+            gx + b * ts * 0.25,
+            gy - ts * 0.6,
+            gx + b * ts * 0.45 + swy * ts,
+            gy - ts * (0.85 + Math.abs(b) * -0.2)
+          );
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // Items, back to front (sorted on their animated position).
     const order = this.items
       .map((_, i) => i)
-      .sort((a, b) => this.items[a].y - this.items[b].y);
+      .sort((a, b) => this.posOf(this.items[a]).ay - this.posOf(this.items[b]).ay);
     for (const i of order) {
       const it = this.items[i];
       const sim = it.sim;
-      const ax = sim ? it.x + sim.ox : it.x;
-      const ay = sim ? it.y + sim.oy : it.y;
+      const { ax, ay } = this.posOf(it);
       const x = ax * W;
       const y = ay * H;
       const s = this.scaleFor(ay);
+      const depth = (ay - GROUND_TOP) / (GROUND_BOT - GROUND_TOP);
       this.shadow(x, y, s);
-      const bobY = sim && sim.state !== "sick" ? Math.sin(sim.bob) * s * 0.03 : 0;
+      const bobY = sim && sim.state !== "sick" ? Math.sin(sim.bob) * s * 0.02 : 0;
       const fn = DRAW[it.k];
       if (fn) {
         ctx.save();
-        if (sim && sim.state === "sick") ctx.globalAlpha = 0.5;
-        fn(ctx, x, y + bobY, s, this.t);
+        // Distant items fade into the haze; sick dinos are ghostly pale.
+        let alpha = 0.76 + depth * 0.24;
+        if (sim && sim.state === "sick") alpha *= 0.55;
+        ctx.globalAlpha = alpha;
+        fn(ctx, x, y + bobY, s, this.t, sim);
         ctx.restore();
       }
       if (sim && sim.state !== "happy" && sim.state !== "feeding") {
-        this.bubble(x, y - s * 1.55, sim.state, it.k);
+        this.bubble(x, y - s * 1.7, sim.state, it.k);
       }
       if (i === this.selected) {
-        ctx.strokeStyle = "#ffd98a";
-        ctx.lineWidth = 3;
-        ctx.setLineDash([6, 5]);
-        ctx.strokeRect(x - s * 0.7, y - s * 1.4, s * 1.4, s * 1.7);
+        ctx.strokeStyle = "rgba(255,217,138,0.95)";
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([7, 6]);
+        ctx.lineDashOffset = -this.t * 26;
+        ctx.beginPath();
+        ctx.ellipse(x, y + 2, s * 0.74, s * 0.24, 0, 0, TAU);
+        ctx.stroke();
         ctx.setLineDash([]);
+      } else if (i === this.hover && !this.placingKey) {
+        ctx.strokeStyle = "rgba(255,255,255,0.35)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.ellipse(x, y + 2, s * 0.7, s * 0.22, 0, 0, TAU);
+        ctx.stroke();
       }
+    }
+
+    // Fireflies on warm nights (jungle / swamp only).
+    if (night > 0.35 && sc.flies) {
+      for (const f of this.flies) {
+        const fx = (f.x + Math.sin(this.t * 0.22 + f.ph) * 0.03) * W;
+        const fy = (f.y + Math.sin(this.t * 0.31 + f.ph * 1.7) * 0.02) * H;
+        const pulse = Math.sin(this.t * 2.2 + f.ph * 3) * 0.5 + 0.5;
+        ctx.globalAlpha = night * pulse * 0.9;
+        const fg = ctx.createRadialGradient(fx, fy, 0, fx, fy, 7);
+        fg.addColorStop(0, "rgba(216,255,140,0.9)");
+        fg.addColorStop(1, "rgba(216,255,140,0)");
+        ctx.fillStyle = fg;
+        ctx.beginPath();
+        ctx.arc(fx, fy, 7, 0, TAU);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
     }
 
     // Placement ghost.
@@ -365,7 +523,7 @@ export class PreserveScene {
       ctx.globalAlpha = 0.55;
       this.shadow(x, y, s);
       const fn = DRAW[this.placingKey];
-      if (fn) fn(ctx, x, y, s, this.t);
+      if (fn) fn(ctx, x, y, s, this.t, null);
       ctx.globalAlpha = 1;
     }
 
@@ -381,10 +539,18 @@ export class PreserveScene {
 
   shadow(x, y, s) {
     const { ctx } = this;
-    ctx.fillStyle = "rgba(0,0,0,0.18)";
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(1, 0.32);
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, s * 0.66);
+    g.addColorStop(0, "rgba(0,0,0,0.30)");
+    g.addColorStop(0.7, "rgba(0,0,0,0.16)");
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = g;
     ctx.beginPath();
-    ctx.ellipse(x, y, s * 0.5, s * 0.16, 0, 0, TAU);
+    ctx.arc(0, 0, s * 0.66, 0, TAU);
     ctx.fill();
+    ctx.restore();
   }
 
   cloud(x, y, s) {
@@ -401,15 +567,34 @@ export class PreserveScene {
     const { ctx } = this;
     const W = this.w;
     const sc = SCENERIES[this.scenery];
+    const parx = this.par.x * W;
+    const pary = this.par.y;
 
-    // Rolling hills.
+    // Far ridge — washed out by distance, barely moves with the camera.
+    ctx.save();
+    ctx.translate(-parx * 0.012, -pary * 3);
+    ctx.fillStyle = lerpColor(sc.hill, "#dfe8ef", 0.45);
+    ctx.beginPath();
+    ctx.moveTo(-30, horizon);
+    for (let x = -30; x <= W + 30; x += 60) {
+      ctx.lineTo(x, horizon - (Math.sin(x * 0.004 + 2) * 0.5 + 0.5) * horizon * 0.2 - 10);
+    }
+    ctx.lineTo(W + 30, horizon);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // Near hills + the biome's signature accent sway more — parallax depth.
+    ctx.save();
+    ctx.translate(-parx * 0.03, -pary * 6);
+
     ctx.fillStyle = sc.hill;
     ctx.beginPath();
-    ctx.moveTo(0, horizon);
-    for (let x = 0; x <= W; x += 50) {
+    ctx.moveTo(-40, horizon + 2);
+    for (let x = -40; x <= W + 40; x += 50) {
       ctx.lineTo(x, horizon - (Math.sin(x * 0.01) * 0.5 + 0.5) * horizon * 0.12 - 6);
     }
-    ctx.lineTo(W, horizon);
+    ctx.lineTo(W + 40, horizon + 2);
     ctx.closePath();
     ctx.fill();
 
@@ -418,10 +603,10 @@ export class PreserveScene {
     if (sc.accent === "volcano" || sc.accent === "lava") {
       ctx.fillStyle = sc.accent === "lava" ? "#3a2018" : "#6f7f55";
       ctx.beginPath();
-      ctx.moveTo(vx - vh, horizon);
+      ctx.moveTo(vx - vh, horizon + 2);
       ctx.lineTo(vx - vh * 0.22, horizon - vh);
       ctx.lineTo(vx + vh * 0.22, horizon - vh);
-      ctx.lineTo(vx + vh, horizon);
+      ctx.lineTo(vx + vh, horizon + 2);
       ctx.closePath();
       ctx.fill();
       if (sc.accent === "lava") {
@@ -444,14 +629,14 @@ export class PreserveScene {
     } else if (sc.accent === "water") {
       // A still lake along the horizon.
       ctx.fillStyle = night > 0.4 ? "#1d3550" : "#4f86a4";
-      ctx.fillRect(0, horizon, W, this.h * 0.06);
+      ctx.fillRect(-40, horizon, W + 80, this.h * 0.06);
       ctx.fillStyle = "rgba(255,255,255,0.15)";
-      ctx.fillRect(0, horizon + 4, W, 2);
+      ctx.fillRect(-40, horizon + 4, W + 80, 2);
     } else if (sc.accent === "dunes") {
       ctx.fillStyle = sc.hill;
       for (let i = 0; i < 3; i++) {
         ctx.beginPath();
-        ctx.ellipse(W * (0.25 + i * 0.28), horizon, W * 0.22, horizon * 0.16, 0, Math.PI, TAU);
+        ctx.ellipse(W * (0.25 + i * 0.28), horizon + 2, W * 0.22, horizon * 0.16, 0, Math.PI, TAU);
         ctx.fill();
       }
     } else if (sc.accent === "pines") {
@@ -460,14 +645,15 @@ export class PreserveScene {
         const px = (i / 8) * W;
         const ph = horizon * (0.16 + (i % 3) * 0.04);
         ctx.beginPath();
-        ctx.moveTo(px, horizon);
-        ctx.lineTo(px - ph * 0.4, horizon);
+        ctx.moveTo(px, horizon + 2);
+        ctx.lineTo(px - ph * 0.4, horizon + 2);
         ctx.lineTo(px, horizon - ph);
-        ctx.lineTo(px + ph * 0.4, horizon);
+        ctx.lineTo(px + ph * 0.4, horizon + 2);
         ctx.closePath();
         ctx.fill();
       }
     }
+    ctx.restore();
   }
 
   // ---------------- the living ecosystem ----------------
@@ -481,6 +667,9 @@ export class PreserveScene {
         wx: 0, wy: 0, // current wander goal
         wt: Math.random() * 3,
         bob: Math.random() * TAU,
+        dir: Math.random() < 0.5 ? -1 : 1, // which way it faces (-1 = left)
+        gait: Math.random() * TAU, // walk-cycle clock
+        amp: 0, // walk-cycle amplitude, eases in/out with movement
         state: "happy",
       };
     }
@@ -515,6 +704,8 @@ export class PreserveScene {
       const herb = HERBIVORES.has(it.k);
       if (!carn && !herb) continue;
       const s = this.ensureSim(it);
+      const pox = s.ox;
+      const poy = s.oy;
 
       // Needs tick down over time.
       s.hunger = Math.max(0, s.hunger - dt * 0.016);
@@ -548,6 +739,8 @@ export class PreserveScene {
             s.hunger = Math.min(1, s.hunger + dt * 0.55);
             eating = true;
           }
+          // Face the meal.
+          if (Math.abs(dx) > 0.01) s.dir = dx > 0 ? 1 : -1;
         } else {
           s.ox += (dx / d) * 0.05 * dt;
           s.oy += (dy / d) * 0.05 * dt;
@@ -567,6 +760,15 @@ export class PreserveScene {
       // Keep them on their patch of ground.
       s.ox = Math.max(-0.18, Math.min(0.18, s.ox));
       s.oy = Math.max(GROUND_TOP, Math.min(GROUND_BOT, it.y + s.oy)) - it.y;
+
+      // Track heading + walk cycle for the artwork: legs swing while moving,
+      // the sprite flips to face its direction of travel.
+      const mdx = s.ox - pox;
+      const mdy = s.oy - poy;
+      const moving = Math.hypot(mdx, mdy) / Math.max(dt, 1e-4) > 0.004;
+      if (Math.abs(mdx) > 1e-5) s.dir = mdx > 0 ? 1 : -1;
+      s.amp += ((moving ? 1 : 0) - s.amp) * Math.min(1, dt * 5);
+      s.gait += dt * (2.5 + s.amp * 6.5);
 
       // Health responds to whether needs are met.
       if (s.hunger > 0.25 && s.thirst > 0.25) s.health = Math.min(1, s.health + dt * 0.05);
@@ -590,9 +792,19 @@ export class PreserveScene {
       state === "sick" ? "💀" : "";
     if (!e) return;
     const { ctx } = this;
-    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.fillStyle = "rgba(0,0,0,0.18)";
+    ctx.beginPath();
+    ctx.arc(x + 2, y + 3, 13, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
     ctx.beginPath();
     ctx.arc(x, y, 13, 0, TAU);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(x - 5, y + 11);
+    ctx.lineTo(x, y + 18);
+    ctx.lineTo(x + 5, y + 11);
+    ctx.closePath();
     ctx.fill();
     ctx.font = "15px serif";
     ctx.textAlign = "center";
@@ -645,6 +857,9 @@ export class PreserveScene {
 
 // ---------------- artwork ----------------
 // Each draw fn anchors at (x, y) = the item's base on the ground, scale s.
+// Dinos additionally take `sim` (may be null for the placement ghost) and are
+// drawn facing LEFT in local space — the sprite flips to face sim.dir.
+
 function leaf(ctx, x, y, len, ang, w, color) {
   ctx.strokeStyle = color;
   ctx.lineWidth = w;
@@ -660,18 +875,98 @@ function leaf(ctx, x, y, len, ang, w, color) {
   ctx.stroke();
 }
 
+// Vertical top-lit body gradient (local coords — call after translate()).
+function vg(ctx, top, bot, c0, c1) {
+  const g = ctx.createLinearGradient(0, top, 0, bot);
+  g.addColorStop(0, c0);
+  g.addColorStop(1, c1);
+  return g;
+}
+
+// A friendly dino eye with an optional sleepy blink.
+function eye(ctx, x, y, r, closed) {
+  if (closed) {
+    ctx.strokeStyle = "#26210f";
+    ctx.lineWidth = Math.max(1, r * 0.5);
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(x - r * 0.9, y);
+    ctx.quadraticCurveTo(x, y + r * 0.9, x + r * 0.9, y);
+    ctx.stroke();
+    return;
+  }
+  ctx.fillStyle = "#f8f4e4";
+  ctx.beginPath();
+  ctx.ellipse(x, y, r * 1.05, r * 1.25, 0, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = "#26210f";
+  ctx.beginPath();
+  ctx.arc(x - r * 0.22, y + r * 0.12, r * 0.62, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,0.95)";
+  ctx.beginPath();
+  ctx.arc(x - r * 0.4, y - r * 0.2, r * 0.24, 0, TAU);
+  ctx.fill();
+}
+
+// One leg: a bowed capsule from hip (hx,hy) to a foot on the ground, with a
+// toe flick. `swing` steps the foot along x, `lift` raises it mid-stride.
+function leg(ctx, hx, hy, w, color, swing = 0, lift = 0) {
+  const fx = hx + swing;
+  const fy = -lift;
+  ctx.strokeStyle = color;
+  ctx.lineCap = "round";
+  ctx.lineWidth = w;
+  ctx.beginPath();
+  ctx.moveTo(hx, hy);
+  ctx.quadraticCurveTo(hx + w * 0.5, (hy + fy) * 0.5, fx, fy);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(fx + w * 0.05, fy);
+  ctx.lineTo(fx - w * 0.8, fy - lift * 0.1);
+  ctx.stroke();
+}
+
+// Stego back plate — a rounded kite.
+function plateShape(ctx, x, y, r) {
+  ctx.beginPath();
+  ctx.moveTo(x - r * 0.55, y);
+  ctx.quadraticCurveTo(x - r * 0.5, y - r * 1.05, x, y - r * 1.3);
+  ctx.quadraticCurveTo(x + r * 0.5, y - r * 1.05, x + r * 0.55, y);
+  ctx.closePath();
+  ctx.fill();
+}
+
+// Shared per-frame animation inputs for a dino.
+function animOf(sim, t) {
+  const ph = sim?.bob ?? 0;
+  const feeding = !!(sim && (sim.eating || sim.drinking));
+  return {
+    flip: (sim?.dir ?? -1) > 0 ? -1 : 1, // art faces left; flip to face right
+    g: sim?.gait ?? 0,
+    amp: sim?.amp ?? 0,
+    ph,
+    feeding,
+    // 0..~0.7 head-drop factor while eating/drinking, with a gentle nibble.
+    dip: feeding ? 0.55 + Math.sin(t * 5 + ph) * 0.12 : 0,
+    blink: sim?.state === "sick" || Math.sin(t * 1.7 + ph * 2.3) > 0.975,
+  };
+}
+
 const DRAW = {
-  fern(ctx, x, y, s) {
+  fern(ctx, x, y, s, t) {
+    const swy = Math.sin((t || 0) * 1.2 + x * 0.02) * 0.05;
     for (let i = 0; i < 7; i++) {
-      const a = -Math.PI / 2 + (i - 3) * 0.34;
+      const a = -Math.PI / 2 + (i - 3) * 0.34 + swy;
       leaf(ctx, x, y, s * 0.95, a, s * 0.08, i % 2 ? "#5f9e3c" : "#74b94c");
     }
   },
-  cycad(ctx, x, y, s) {
+  cycad(ctx, x, y, s, t) {
     ctx.fillStyle = "#6b4a2a";
     ctx.fillRect(x - s * 0.08, y - s * 0.35, s * 0.16, s * 0.36);
+    const swy = Math.sin((t || 0) * 1.1 + x * 0.03) * 0.04;
     for (let i = 0; i < 9; i++) {
-      const a = -Math.PI / 2 + (i - 4) * 0.26;
+      const a = -Math.PI / 2 + (i - 4) * 0.26 + swy;
       leaf(ctx, x, y - s * 0.32, s * 0.7, a, s * 0.07, "#4e8a36");
     }
   },
@@ -684,7 +979,7 @@ const DRAW = {
       ctx.fill();
     }
   },
-  palm(ctx, x, y, s) {
+  palm(ctx, x, y, s, t) {
     ctx.strokeStyle = "#7a5630";
     ctx.lineWidth = s * 0.12;
     ctx.lineCap = "round";
@@ -693,8 +988,9 @@ const DRAW = {
     ctx.quadraticCurveTo(x + s * 0.18, y - s * 0.8, x + s * 0.08, y - s * 1.4);
     ctx.stroke();
     const tx = x + s * 0.08, ty = y - s * 1.4;
+    const swy = Math.sin((t || 0) * 1.4 + x * 0.02) * 0.06;
     for (let i = 0; i < 7; i++) {
-      const a = Math.PI + 0.25 + (i / 6) * (Math.PI - 0.5);
+      const a = Math.PI + 0.25 + (i / 6) * (Math.PI - 0.5) + swy;
       leaf(ctx, tx, ty, s * 0.85, a, s * 0.07, i % 2 ? "#4e8a36" : "#5fa544");
     }
     ctx.fillStyle = "#caa24a";
@@ -748,13 +1044,16 @@ const DRAW = {
     ctx.stroke();
   },
   pond(ctx, x, y, s, t) {
-    ctx.fillStyle = "#3f93c4";
+    ctx.fillStyle = "#2c6a92";
     ctx.beginPath();
-    ctx.ellipse(x, y - s * 0.05, s * 0.62, s * 0.26, 0, 0, TAU);
+    ctx.ellipse(x, y - s * 0.03, s * 0.64, s * 0.27, 0, 0, TAU);
     ctx.fill();
-    ctx.fillStyle = "#7cc4e6";
+    const wg = ctx.createRadialGradient(x, y - s * 0.08, 0, x, y - s * 0.08, s * 0.55);
+    wg.addColorStop(0, "#8fd0ec");
+    wg.addColorStop(1, "#3f93c4");
+    ctx.fillStyle = wg;
     ctx.beginPath();
-    ctx.ellipse(x, y - s * 0.08, s * 0.5, s * 0.18, 0, 0, TAU);
+    ctx.ellipse(x, y - s * 0.08, s * 0.52, s * 0.19, 0, 0, TAU);
     ctx.fill();
     ctx.strokeStyle = "rgba(255,255,255,0.6)";
     ctx.lineWidth = s * 0.02;
@@ -762,6 +1061,13 @@ const DRAW = {
     ctx.beginPath();
     ctx.ellipse(x, y - s * 0.08, r, r * 0.36, 0, 0, TAU);
     ctx.stroke();
+    // Sparkle glints drifting on the surface.
+    ctx.fillStyle = "rgba(255,255,255,0.7)";
+    for (let i = 0; i < 3; i++) {
+      const gx = x + Math.sin(t * 0.9 + i * 2.1) * s * 0.3;
+      const gy = y - s * 0.1 + Math.cos(t * 0.7 + i * 1.4) * s * 0.06;
+      ctx.fillRect(gx, gy, s * 0.05, s * 0.012);
+    }
   },
   nest(ctx, x, y, s) {
     ctx.strokeStyle = "#6b4a2a";
@@ -811,145 +1117,660 @@ const DRAW = {
     ctx.ellipse(x - s * 0.06, y - s * 0.26, s * 0.1, s * 0.07, -0.3, 0, TAU);
     ctx.fill();
   },
-  ptero(ctx, x, y, s) {
-    // Standing pteranodon.
-    ctx.strokeStyle = "#a98a5a";
-    ctx.lineWidth = s * 0.06;
+
+  // ---------------- the residents ----------------
+  trex(ctx, x, y, s, t, sim) {
+    const { flip, g, amp, ph, feeding, dip, blink } = animOf(sim, t);
+    // A rare, mighty (adorable) roar when it isn't busy eating.
+    const roar = !feeding && sim ? Math.pow(Math.max(0, Math.sin(t * 0.5 + ph)), 12) : 0;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(flip, 1);
+
+    const hide = vg(ctx, -s * 1.9, 0, "#8ea254", "#54622f");
+    const dark = "#42501f";
+    const mid = "#5f7034";
+
+    // Far leg, stepping opposite the near one.
+    leg(ctx, s * 0.16, -s * 0.72, s * 0.2, dark,
+      Math.sin(g + Math.PI) * amp * s * 0.24,
+      Math.max(0, Math.sin(g + Math.PI + 1.2)) * amp * s * 0.12);
+
+    // Tail — heavy counterweight with a lazy sway.
+    const sway = Math.sin(t * 1.4 + ph) * s * 0.07;
+    ctx.fillStyle = hide;
+    ctx.beginPath();
+    ctx.moveTo(s * 0.18, -s * 1.12);
+    ctx.quadraticCurveTo(s * 0.95, -s * 1.05, s * 1.55, -s * 0.62 + sway);
+    ctx.quadraticCurveTo(s * 0.9, -s * 0.6, s * 0.22, -s * 0.62);
+    ctx.closePath();
+    ctx.fill();
+
+    // Torso — deep chest, leaning into the hunt.
+    ctx.beginPath();
+    ctx.ellipse(-s * 0.02, -s * 0.92, s * 0.5, s * 0.46, -0.18, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = "#d3dca2";
+    ctx.beginPath();
+    ctx.ellipse(-s * 0.1, -s * 0.72, s * 0.34, s * 0.24, -0.15, 0, TAU);
+    ctx.fill();
+
+    // Back stripes.
+    ctx.strokeStyle = "rgba(40,52,16,0.5)";
+    ctx.lineWidth = s * 0.045;
+    ctx.lineCap = "round";
+    for (let i = 0; i < 3; i++) {
+      const bx = s * (0.28 - i * 0.2);
+      ctx.beginPath();
+      ctx.moveTo(bx, -s * 1.3);
+      ctx.quadraticCurveTo(bx + s * 0.1, -s * 1.12, bx + s * 0.04, -s * 0.98);
+      ctx.stroke();
+    }
+
+    // Near leg — big drumstick thigh + shin.
+    ctx.fillStyle = hide;
+    ctx.beginPath();
+    ctx.ellipse(s * 0.1, -s * 0.62, s * 0.24, s * 0.3, 0.15, 0, TAU);
+    ctx.fill();
+    leg(ctx, s * 0.12, -s * 0.5, s * 0.17, mid,
+      Math.sin(g) * amp * s * 0.24,
+      Math.max(0, Math.sin(g + 1.2)) * amp * s * 0.12);
+
+    // Tiny arms — famously useless.
+    ctx.strokeStyle = mid;
+    ctx.lineWidth = s * 0.07;
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.32, -s * 0.95);
+    ctx.quadraticCurveTo(-s * 0.44, -s * 0.9, -s * 0.46, -s * 0.8);
+    ctx.stroke();
+
+    // Neck + head (drops to feed, tips back to roar).
+    const hx = -s * 0.42;
+    const hy = -s * (1.5 - dip * 0.9 + roar * 0.12);
+    ctx.strokeStyle = hide;
+    ctx.lineWidth = s * 0.3;
     ctx.lineCap = "round";
     ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(x, y - s * 0.5);
+    ctx.moveTo(-s * 0.18, -s * 1.1);
+    ctx.quadraticCurveTo(-s * 0.3, -s * 1.32, hx + s * 0.1, hy + s * 0.05);
     ctx.stroke();
-    ctx.fillStyle = "#c8a86e";
+
+    ctx.save();
+    ctx.translate(hx, hy);
+    ctx.rotate(-dip * 0.55 + roar * 0.3);
+    const open = Math.max(feeding ? (Math.sin(t * 7) * 0.5 + 0.5) * 0.5 : 0, roar * 0.75);
+    // Skull + snout.
+    ctx.fillStyle = hide;
     ctx.beginPath();
-    ctx.ellipse(x, y - s * 0.6, s * 0.18, s * 0.13, 0, 0, TAU);
+    ctx.ellipse(0, -s * 0.04, s * 0.3, s * 0.2, 0, 0, TAU);
     ctx.fill();
-    // Crest + beak.
     ctx.beginPath();
-    ctx.moveTo(x + s * 0.1, y - s * 0.66);
-    ctx.lineTo(x + s * 0.5, y - s * 0.72);
-    ctx.lineTo(x + s * 0.12, y - s * 0.56);
-    ctx.fillStyle = "#b08f56";
+    ctx.moveTo(-s * 0.05, -s * 0.2);
+    ctx.quadraticCurveTo(-s * 0.5, -s * 0.22, -s * 0.55, -s * 0.02);
+    ctx.lineTo(-s * 0.05, s * 0.06);
+    ctx.closePath();
     ctx.fill();
-    // Folded wings.
-    ctx.strokeStyle = "#9c7d4d";
-    ctx.lineWidth = s * 0.05;
-    ctx.beginPath();
-    ctx.moveTo(x, y - s * 0.45);
-    ctx.lineTo(x - s * 0.35, y - s * 0.1);
-    ctx.moveTo(x, y - s * 0.45);
-    ctx.lineTo(x + s * 0.3, y - s * 0.12);
-    ctx.stroke();
-  },
-  raptor(ctx, x, y, s) {
-    dino(ctx, x, y, s * 0.85, { body: "#b5613a", dark: "#7a3d24", neck: 0.6, head: 0.34 });
-  },
-  stego(ctx, x, y, s) {
-    dino(ctx, x, y, s, { body: "#6f9e4e", dark: "#3e5a2c", neck: 0.25, head: 0.3, lowHead: true });
-    // Back plates.
-    ctx.fillStyle = "#4e7a36";
-    for (let i = -2; i <= 2; i++) {
+    // Teeth along the upper lip.
+    ctx.fillStyle = "#f2eedd";
+    for (let i = 0; i < 4; i++) {
+      const tx = -s * (0.14 + i * 0.1);
       ctx.beginPath();
-      ctx.moveTo(x + i * s * 0.22, y - s * 0.7);
-      ctx.lineTo(x + i * s * 0.22 - s * 0.1, y - s * 0.95);
-      ctx.lineTo(x + i * s * 0.22 + s * 0.1, y - s * 0.95);
+      ctx.moveTo(tx, s * 0.02);
+      ctx.lineTo(tx - s * 0.03, s * 0.09);
+      ctx.lineTo(tx - s * 0.06, s * 0.02);
       ctx.closePath();
       ctx.fill();
     }
-  },
-  trike(ctx, x, y, s) {
-    dino(ctx, x, y, s, { body: "#7d8a5a", dark: "#4a5436", neck: 0.35, head: 0.4, lowHead: true });
-    // Frill + horns at head (head sits front-left around x-s*0.7).
-    const hx = x - s * 0.8, hy = y - s * 0.7;
-    ctx.fillStyle = "#9aa46e";
+    // Lower jaw, hinged.
+    ctx.save();
+    ctx.translate(-s * 0.02, s * 0.05);
+    ctx.rotate(-open * 0.7);
+    ctx.fillStyle = mid;
     ctx.beginPath();
-    ctx.arc(hx + s * 0.1, hy, s * 0.28, Math.PI * 0.4, Math.PI * 1.6);
+    ctx.moveTo(0, 0);
+    ctx.quadraticCurveTo(-s * 0.3, s * 0.02, -s * 0.45, -s * 0.01);
+    ctx.lineTo(-s * 0.4, s * 0.1);
+    ctx.quadraticCurveTo(-s * 0.1, s * 0.14, 0, s * 0.08);
+    ctx.closePath();
     ctx.fill();
-    ctx.strokeStyle = "#e8e0c0";
+    ctx.restore();
+    // Brow ridge + eye + nostril.
+    ctx.fillStyle = dark;
+    ctx.beginPath();
+    ctx.ellipse(-s * 0.06, -s * 0.17, s * 0.09, s * 0.045, -0.2, 0, TAU);
+    ctx.fill();
+    eye(ctx, -s * 0.08, -s * 0.1, s * 0.05, blink);
+    ctx.fillStyle = dark;
+    ctx.beginPath();
+    ctx.arc(-s * 0.46, -s * 0.08, s * 0.02, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.restore();
+  },
+
+  raptor(ctx, x, y, s0, t, sim) {
+    const s = s0 * 0.92;
+    const { flip, g, amp, ph, feeding, dip, blink } = animOf(sim, t);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(flip, 1);
+
+    const hide = vg(ctx, -s * 1.4, 0, "#c87a42", "#8a4a24");
+    const dark = "#6b3a1c";
+    const mid = "#a05a2e";
+    const crest = "#7a4020";
+
+    // Far leg — raptors take long, springy strides.
+    leg(ctx, s * 0.14, -s * 0.55, s * 0.11, dark,
+      Math.sin(g + Math.PI) * amp * s * 0.3,
+      Math.max(0, Math.sin(g + Math.PI + 1.2)) * amp * s * 0.14);
+
+    // Long stiff tail with a feather fan at the tip.
+    const sway = Math.sin(t * 2.2 + ph) * s * 0.05;
+    ctx.fillStyle = hide;
+    ctx.beginPath();
+    ctx.moveTo(s * 0.2, -s * 0.82);
+    ctx.quadraticCurveTo(s * 0.9, -s * 0.95, s * 1.45, -s * 0.88 + sway);
+    ctx.quadraticCurveTo(s * 0.9, -s * 0.75, s * 0.22, -s * 0.55);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = crest;
     ctx.lineWidth = s * 0.05;
-    ctx.beginPath();
-    ctx.moveTo(hx - s * 0.05, hy - s * 0.1);
-    ctx.lineTo(hx - s * 0.3, hy - s * 0.3);
-    ctx.moveTo(hx, hy + s * 0.05);
-    ctx.lineTo(hx - s * 0.28, hy - s * 0.02);
-    ctx.stroke();
-  },
-  bronto(ctx, x, y, s) {
-    const c = "#6f86a8", d = "#46566f";
+    ctx.lineCap = "round";
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath();
+      ctx.moveTo(s * 1.42, -s * 0.86 + sway);
+      ctx.lineTo(s * (1.6 + 0.04 * i), -s * (0.86 + i * 0.14) + sway);
+      ctx.stroke();
+    }
+
     // Body.
-    ctx.fillStyle = c;
+    ctx.fillStyle = hide;
     ctx.beginPath();
-    ctx.ellipse(x, y - s * 0.55, s * 0.6, s * 0.4, 0, 0, TAU);
+    ctx.ellipse(-s * 0.05, -s * 0.68, s * 0.42, s * 0.26, -0.1, 0, TAU);
     ctx.fill();
-    // Legs.
-    ctx.fillStyle = d;
-    for (const lx of [-0.4, -0.15, 0.15, 0.4]) ctx.fillRect(x + lx * s - s * 0.06, y - s * 0.3, s * 0.12, s * 0.3);
-    // Long neck + tail.
-    ctx.strokeStyle = c;
-    ctx.lineWidth = s * 0.22;
+    ctx.fillStyle = "#eed2a0";
+    ctx.beginPath();
+    ctx.ellipse(-s * 0.08, -s * 0.58, s * 0.3, s * 0.13, -0.08, 0, TAU);
+    ctx.fill();
+
+    // Tiger stripes down the back.
+    ctx.strokeStyle = "rgba(74,36,12,0.55)";
+    ctx.lineWidth = s * 0.04;
+    for (let i = 0; i < 3; i++) {
+      const bx = s * (0.22 - i * 0.17);
+      ctx.beginPath();
+      ctx.moveTo(bx, -s * 0.92);
+      ctx.quadraticCurveTo(bx + s * 0.07, -s * 0.8, bx + s * 0.03, -s * 0.68);
+      ctx.stroke();
+    }
+
+    // Near leg + the sickle claw it's famous for.
+    const nsw = Math.sin(g) * amp * s * 0.3;
+    const nlf = Math.max(0, Math.sin(g + 1.2)) * amp * s * 0.14;
+    leg(ctx, s * 0.1, -s * 0.52, s * 0.11, mid, nsw, nlf);
+    ctx.strokeStyle = "#f2eedd";
+    ctx.lineWidth = s * 0.035;
+    ctx.beginPath();
+    ctx.moveTo(s * 0.1 + nsw - s * 0.03, -nlf - s * 0.08);
+    ctx.quadraticCurveTo(s * 0.1 + nsw - s * 0.12, -nlf - s * 0.14, s * 0.1 + nsw - s * 0.14, -nlf - s * 0.05);
+    ctx.stroke();
+
+    // Feathered little arm.
+    ctx.strokeStyle = mid;
+    ctx.lineWidth = s * 0.06;
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.22, -s * 0.72);
+    ctx.lineTo(-s * 0.4, -s * 0.58);
+    ctx.stroke();
+    ctx.strokeStyle = crest;
+    ctx.lineWidth = s * 0.035;
+    for (let i = 0; i < 2; i++) {
+      ctx.beginPath();
+      ctx.moveTo(-s * (0.3 + i * 0.05), -s * (0.66 - i * 0.03));
+      ctx.lineTo(-s * (0.28 + i * 0.05), -s * (0.52 - i * 0.03));
+      ctx.stroke();
+    }
+
+    // Neck + head.
+    const hx = -s * 0.68;
+    const hy = -s * (1.12 - dip * 0.62);
+    ctx.strokeStyle = hide;
+    ctx.lineWidth = s * 0.14;
     ctx.lineCap = "round";
     ctx.beginPath();
-    ctx.moveTo(x - s * 0.5, y - s * 0.5);
-    ctx.quadraticCurveTo(x - s * 1.1, y - s * 0.9, x - s * 1.1, y - s * 1.5);
+    ctx.moveTo(-s * 0.32, -s * 0.78);
+    ctx.quadraticCurveTo(-s * 0.52, -s * 0.98, hx + s * 0.06, hy + s * 0.04);
     ctx.stroke();
-    ctx.lineWidth = s * 0.16;
+
+    ctx.save();
+    ctx.translate(hx, hy);
+    ctx.rotate(-dip * 0.5);
+    const open = feeding ? (Math.sin(t * 8) * 0.5 + 0.5) * 0.3 : 0;
+    ctx.fillStyle = hide;
     ctx.beginPath();
-    ctx.moveTo(x + s * 0.55, y - s * 0.55);
-    ctx.quadraticCurveTo(x + s * 1.2, y - s * 0.4, x + s * 1.4, y - s * 0.7);
+    ctx.ellipse(0, -s * 0.02, s * 0.16, s * 0.11, 0, 0, TAU);
+    ctx.fill();
+    // Snout wedge + jaw.
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.02, -s * 0.1);
+    ctx.quadraticCurveTo(-s * 0.32, -s * 0.1, -s * 0.4, -s * 0.01 + open * s * 0.05);
+    ctx.lineTo(-s * 0.02, s * 0.06);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = "rgba(60,28,10,0.6)";
+    ctx.lineWidth = s * 0.02;
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.36, s * 0.0 + open * s * 0.04);
+    ctx.lineTo(-s * 0.06, s * 0.02);
     ctx.stroke();
-    // Head.
-    ctx.fillStyle = c;
-    ctx.beginPath();
-    ctx.ellipse(x - s * 1.1, y - s * 1.55, s * 0.16, s * 0.12, 0, 0, TAU);
-    ctx.fill();
-    ctx.fillStyle = "#1c2530";
-    ctx.beginPath();
-    ctx.arc(x - s * 1.18, y - s * 1.58, s * 0.03, 0, TAU);
-    ctx.fill();
+    // Head-crest feathers swept back.
+    ctx.strokeStyle = crest;
+    ctx.lineWidth = s * 0.04;
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath();
+      ctx.moveTo(s * 0.02, -s * 0.1);
+      ctx.quadraticCurveTo(s * (0.14 + i * 0.05), -s * (0.2 + i * 0.05), s * (0.24 + i * 0.06), -s * (0.14 + i * 0.06));
+      ctx.stroke();
+    }
+    eye(ctx, -s * 0.04, -s * 0.04, s * 0.04, blink);
+    ctx.restore();
+
+    ctx.restore();
   },
-  trex(ctx, x, y, s) {
-    const c = "#7a8a4a", d = "#4a5630";
-    // Legs.
-    ctx.fillStyle = d;
-    ctx.fillRect(x - s * 0.05, y - s * 0.5, s * 0.18, s * 0.5);
-    ctx.fillRect(x - s * 0.32, y - s * 0.45, s * 0.16, s * 0.45);
-    // Tail.
-    ctx.strokeStyle = c;
+
+  stego(ctx, x, y, s, t, sim) {
+    const { flip, g, amp, ph, dip, blink } = animOf(sim, t);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(flip, 1);
+
+    const hide = vg(ctx, -s * 1.1, 0, "#71a463", "#3e6238");
+    const dark = "#32502c";
+    const mid = "#4e7a44";
+    const sway = Math.sin(t * 1.6 + ph) * s * 0.04;
+
+    const sw = (p) => Math.sin(g + p) * amp * s * 0.16;
+    const lf = (p) => Math.max(0, Math.sin(g + p + 1.2)) * amp * s * 0.08;
+
+    // Far legs (diagonal gait).
+    leg(ctx, -s * 0.38, -s * 0.4, s * 0.13, dark, sw(Math.PI), lf(Math.PI));
+    leg(ctx, s * 0.42, -s * 0.42, s * 0.14, dark, sw(0.6), lf(0.6));
+
+    // Point on the arched spine, u 0 (head) .. 1 (tail).
+    const arch = (u) => [
+      -s * 0.72 + u * s * 1.44,
+      -s * (0.55 + Math.sin(u * Math.PI) * 0.45),
+    ];
+
+    // Back row of plates (darker, offset).
+    ctx.fillStyle = "#9c5a28";
+    for (let i = 0; i < 4; i++) {
+      const [px, py] = arch(0.2 + i * 0.2);
+      plateShape(ctx, px + s * 0.1, py + s * 0.06, s * 0.16);
+    }
+
+    // Arched body.
+    ctx.fillStyle = hide;
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.78, -s * 0.32);
+    ctx.quadraticCurveTo(-s * 0.5, -s * 0.85, 0, -s * 1.0);
+    ctx.quadraticCurveTo(s * 0.55, -s * 0.85, s * 0.8, -s * 0.35);
+    ctx.quadraticCurveTo(s * 0.45, -s * 0.1, 0, -s * 0.12);
+    ctx.quadraticCurveTo(-s * 0.5, -s * 0.1, -s * 0.78, -s * 0.32);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#bcd4a2";
+    ctx.beginPath();
+    ctx.ellipse(-s * 0.02, -s * 0.26, s * 0.5, s * 0.14, 0, 0, TAU);
+    ctx.fill();
+
+    // Front row of plates — the classic rusty kites.
+    const plate = vg(ctx, -s * 1.5, -s * 0.5, "#d08848", "#9c5a28");
+    ctx.fillStyle = plate;
+    for (let i = 0; i < 5; i++) {
+      const [px, py] = arch(0.1 + i * 0.2);
+      plateShape(ctx, px, py + s * 0.04, s * 0.2);
+    }
+
+    // Near legs.
+    leg(ctx, -s * 0.34, -s * 0.36, s * 0.13, mid, sw(0), lf(0));
+    leg(ctx, s * 0.46, -s * 0.38, s * 0.14, mid, sw(Math.PI + 0.6), lf(Math.PI + 0.6));
+
+    // Tail with the thagomizer spikes.
+    ctx.strokeStyle = hide;
+    ctx.lineWidth = s * 0.16;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(s * 0.72, -s * 0.4);
+    ctx.quadraticCurveTo(s * 1.05, -s * 0.32, s * 1.3, -s * 0.18 + sway);
+    ctx.stroke();
+    ctx.strokeStyle = "#efe8d2";
+    ctx.lineWidth = s * 0.05;
+    for (const [dx2, dy2] of [[-0.02, -0.28], [0.12, -0.24]]) {
+      ctx.beginPath();
+      ctx.moveTo(s * 1.24, -s * 0.2 + sway);
+      ctx.lineTo(s * (1.24 + dx2), -s * 0.2 + sway + s * dy2);
+      ctx.stroke();
+    }
+
+    // Little head, low to the ground (drops further when grazing).
+    const hx = -s * 0.98;
+    const hy = -s * (0.3 - dip * 0.2);
+    ctx.strokeStyle = hide;
+    ctx.lineWidth = s * 0.14;
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.7, -s * 0.35);
+    ctx.quadraticCurveTo(-s * 0.85, -s * 0.35, hx + s * 0.05, hy);
+    ctx.stroke();
+    ctx.fillStyle = hide;
+    ctx.beginPath();
+    ctx.ellipse(hx, hy, s * 0.13, s * 0.09, -0.1, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = dark;
+    ctx.beginPath();
+    ctx.moveTo(hx - s * 0.1, hy - s * 0.03);
+    ctx.lineTo(hx - s * 0.2, hy + s * 0.02);
+    ctx.lineTo(hx - s * 0.08, hy + s * 0.06);
+    ctx.closePath();
+    ctx.fill();
+    eye(ctx, hx - s * 0.02, hy - s * 0.02, s * 0.032, blink);
+
+    ctx.restore();
+  },
+
+  trike(ctx, x, y, s, t, sim) {
+    const { flip, g, amp, ph, dip, blink } = animOf(sim, t);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(flip, 1);
+
+    const hide = vg(ctx, -s * 1.2, 0, "#94a06a", "#59653c");
+    const dark = "#495430";
+    const mid = "#6d7a48";
+    const horn = "#efe8d2";
+
+    const sw = (p) => Math.sin(g + p) * amp * s * 0.15;
+    const lf = (p) => Math.max(0, Math.sin(g + p + 1.2)) * amp * s * 0.07;
+
+    // Far legs.
+    leg(ctx, -s * 0.32, -s * 0.5, s * 0.15, dark, sw(Math.PI), lf(Math.PI));
+    leg(ctx, s * 0.42, -s * 0.5, s * 0.16, dark, sw(0.6), lf(0.6));
+
+    // Stubby tail.
+    const sway = Math.sin(t * 1.7 + ph) * s * 0.04;
+    ctx.strokeStyle = hide;
     ctx.lineWidth = s * 0.18;
     ctx.lineCap = "round";
     ctx.beginPath();
-    ctx.moveTo(x + s * 0.1, y - s * 0.6);
-    ctx.quadraticCurveTo(x + s * 0.9, y - s * 0.45, x + s * 1.1, y - s * 0.15);
+    ctx.moveTo(s * 0.6, -s * 0.6);
+    ctx.quadraticCurveTo(s * 0.95, -s * 0.5, s * 1.12, -s * 0.28 + sway);
     ctx.stroke();
-    // Body.
-    ctx.fillStyle = c;
+
+    // Barrel body.
+    ctx.fillStyle = hide;
     ctx.beginPath();
-    ctx.ellipse(x, y - s * 0.8, s * 0.4, s * 0.5, 0, 0, TAU);
+    ctx.ellipse(s * 0.08, -s * 0.62, s * 0.62, s * 0.4, -0.05, 0, TAU);
     ctx.fill();
-    // Head.
+    ctx.fillStyle = "#c9d1a2";
     ctx.beginPath();
-    ctx.ellipse(x - s * 0.4, y - s * 1.2, s * 0.34, s * 0.24, -0.2, 0, TAU);
+    ctx.ellipse(s * 0.05, -s * 0.42, s * 0.44, s * 0.18, -0.04, 0, TAU);
     ctx.fill();
-    // Jaw.
-    ctx.fillStyle = d;
+    // Hide speckles.
+    ctx.fillStyle = "rgba(52,62,30,0.4)";
+    for (const [px2, py2] of [[0.35, -0.8], [0.1, -0.88], [-0.15, -0.78], [0.45, -0.62]]) {
+      ctx.beginPath();
+      ctx.arc(s * px2, s * py2, s * 0.035, 0, TAU);
+      ctx.fill();
+    }
+
+    // Near legs — sturdy columns.
+    leg(ctx, -s * 0.28, -s * 0.46, s * 0.15, mid, sw(0), lf(0));
+    leg(ctx, s * 0.48, -s * 0.46, s * 0.16, mid, sw(Math.PI + 0.6), lf(Math.PI + 0.6));
+
+    // The great frill — a scalloped shield behind the head.
+    const fx = -s * 0.5;
+    const fy = -s * 0.92;
+    ctx.fillStyle = vg(ctx, fy - s * 0.45, fy + s * 0.45, "#aab578", "#7c8752");
     ctx.beginPath();
-    ctx.moveTo(x - s * 0.7, y - s * 1.12);
-    ctx.lineTo(x - s * 0.7, y - s * 1.0);
-    ctx.lineTo(x - s * 0.3, y - s * 1.05);
+    ctx.arc(fx, fy, s * 0.42, 0, TAU);
+    ctx.fill();
+    // Scalloped rim bumps.
+    for (let i = 0; i < 7; i++) {
+      const a = Math.PI * 0.55 + (i / 6) * Math.PI * 1.1;
+      ctx.beginPath();
+      ctx.arc(fx + Math.cos(a) * s * 0.42, fy + Math.sin(a) * s * 0.42, s * 0.06, 0, TAU);
+      ctx.fill();
+    }
+    ctx.strokeStyle = dark;
+    ctx.lineWidth = s * 0.035;
+    ctx.beginPath();
+    ctx.arc(fx, fy, s * 0.33, 0, TAU);
+    ctx.stroke();
+    // Frill spots.
+    ctx.fillStyle = "rgba(60,70,34,0.55)";
+    for (let i = 0; i < 5; i++) {
+      const a = Math.PI * 0.6 + (i / 4) * Math.PI;
+      ctx.beginPath();
+      ctx.arc(fx + Math.cos(a) * s * 0.24, fy + Math.sin(a) * s * 0.24, s * 0.035, 0, TAU);
+      ctx.fill();
+    }
+
+    // Head — beaked face in front of the frill, dips to graze.
+    ctx.save();
+    ctx.translate(-s * 0.76, -s * (0.66 - dip * 0.3));
+    ctx.rotate(-dip * 0.4);
+    ctx.fillStyle = hide;
+    ctx.beginPath();
+    ctx.moveTo(s * 0.14, -s * 0.22);
+    ctx.quadraticCurveTo(-s * 0.2, -s * 0.24, -s * 0.3, -s * 0.02);
+    ctx.quadraticCurveTo(-s * 0.2, s * 0.14, s * 0.12, s * 0.14);
     ctx.closePath();
     ctx.fill();
-    // Tiny arm.
-    ctx.strokeStyle = c;
-    ctx.lineWidth = s * 0.06;
+    // Beak.
+    ctx.fillStyle = "#c9b88a";
     ctx.beginPath();
-    ctx.moveTo(x - s * 0.15, y - s * 0.75);
-    ctx.lineTo(x - s * 0.28, y - s * 0.6);
-    ctx.stroke();
-    // Eye.
-    ctx.fillStyle = "#1c2510";
-    ctx.beginPath();
-    ctx.arc(x - s * 0.5, y - s * 1.25, s * 0.04, 0, TAU);
+    ctx.moveTo(-s * 0.24, -s * 0.06);
+    ctx.quadraticCurveTo(-s * 0.42, -s * 0.04, -s * 0.4, s * 0.08);
+    ctx.lineTo(-s * 0.18, s * 0.1);
+    ctx.closePath();
     ctx.fill();
+    // Nose horn.
+    ctx.fillStyle = horn;
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.26, -s * 0.08);
+    ctx.quadraticCurveTo(-s * 0.3, -s * 0.26, -s * 0.22, -s * 0.3);
+    ctx.lineTo(-s * 0.16, -s * 0.1);
+    ctx.closePath();
+    ctx.fill();
+    // Twin brow horns sweeping forward.
+    ctx.strokeStyle = horn;
+    ctx.lineCap = "round";
+    for (const [oy2, lw] of [[-0.02, 0.07], [0.05, 0.06]]) {
+      ctx.lineWidth = s * lw;
+      ctx.beginPath();
+      ctx.moveTo(s * 0.06, -s * (0.16 - oy2));
+      ctx.quadraticCurveTo(-s * 0.18, -s * (0.36 - oy2), -s * 0.36, -s * (0.44 - oy2));
+      ctx.stroke();
+    }
+    eye(ctx, -s * 0.06, -s * 0.04, s * 0.04, blink);
+    ctx.restore();
+
+    ctx.restore();
+  },
+
+  bronto(ctx, x, y, s, t, sim) {
+    const { flip, g, amp, ph, dip, blink } = animOf(sim, t);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(flip, 1);
+
+    const hide = vg(ctx, -s * 2.5, 0, "#8fa3c0", "#54657f");
+    const dark = "#46536a";
+    const midc = "#66779a";
+
+    const sw = (p) => Math.sin(g + p) * amp * s * 0.14;
+    const lf = (p) => Math.max(0, Math.sin(g + p + 1.2)) * amp * s * 0.06;
+
+    // Far legs — great columns.
+    leg(ctx, -s * 0.42, -s * 0.6, s * 0.17, dark, sw(Math.PI), lf(Math.PI));
+    leg(ctx, s * 0.46, -s * 0.6, s * 0.18, dark, sw(0.6), lf(0.6));
+
+    // Whip tail.
+    const sway = Math.sin(t * 1.1 + ph) * s * 0.1;
+    ctx.strokeStyle = hide;
+    ctx.lineCap = "round";
+    ctx.lineWidth = s * 0.2;
+    ctx.beginPath();
+    ctx.moveTo(s * 0.6, -s * 0.85);
+    ctx.quadraticCurveTo(s * 1.25, -s * 0.7, s * 1.7, -s * 0.28 + sway);
+    ctx.stroke();
+    ctx.lineWidth = s * 0.08;
+    ctx.beginPath();
+    ctx.moveTo(s * 1.66, -s * 0.3 + sway);
+    ctx.quadraticCurveTo(s * 1.85, -s * 0.22 + sway, s * 1.95, -s * 0.3 + sway * 1.4);
+    ctx.stroke();
+
+    // Mountainous body.
+    ctx.fillStyle = hide;
+    ctx.beginPath();
+    ctx.ellipse(s * 0.05, -s * 0.85, s * 0.72, s * 0.48, -0.06, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = "#cdd6e2";
+    ctx.beginPath();
+    ctx.ellipse(s * 0.02, -s * 0.58, s * 0.5, s * 0.2, -0.05, 0, TAU);
+    ctx.fill();
+
+    // Near legs.
+    leg(ctx, -s * 0.38, -s * 0.55, s * 0.17, midc, sw(0), lf(0));
+    leg(ctx, s * 0.5, -s * 0.55, s * 0.18, midc, sw(Math.PI + 0.6), lf(Math.PI + 0.6));
+
+    // The neck — a slow, swaying crane that sweeps down to drink.
+    const wob = Math.sin(t * 0.7 + ph) * s * 0.06;
+    const hx = -s * (1.05 + dip * 0.3) + wob;
+    const hy = -s * (2.25 - dip * 2.55);
+    ctx.strokeStyle = hide;
+    ctx.lineWidth = s * 0.26;
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.3, -s * 1.0);
+    ctx.quadraticCurveTo(-s * 0.9, -s * (1.9 - dip * 1.2), hx, hy);
+    ctx.stroke();
+
+    // Little head way up there (or down at the pond).
+    ctx.save();
+    ctx.translate(hx, hy);
+    ctx.rotate(-dip * 0.8);
+    ctx.fillStyle = hide;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, s * 0.17, s * 0.12, -0.15, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = dark;
+    ctx.beginPath();
+    ctx.arc(-s * 0.14, s * 0.01, s * 0.02, 0, TAU);
+    ctx.fill();
+    eye(ctx, -s * 0.05, -s * 0.04, s * 0.038, blink);
+    ctx.restore();
+
+    ctx.restore();
+  },
+
+  ptero(ctx, x, y, s0, t, sim) {
+    const s = s0 * 0.95;
+    const { flip, ph, dip, blink } = animOf(sim, t);
+    // Every so often it stretches its huge wings — otherwise they stay folded
+    // and it stands on its wing-knuckles like the weirdo it is.
+    const st = sim ? Math.pow(Math.max(0, Math.sin(t * 0.35 + ph)), 10) : 0;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(flip, 1);
+
+    const hide = vg(ctx, -s * 1.6, 0, "#cdaa72", "#8f7040");
+    const memb = "#a5824e";
+    const dark = "#6e552f";
+    const crest = "#c05a3a";
+
+    // Far wing — folded tall behind the body, flaring open on a stretch.
+    ctx.fillStyle = memb;
+    ctx.beginPath();
+    ctx.moveTo(s * 0.02, -s * 0.9);
+    ctx.quadraticCurveTo(
+      s * (0.35 + st * 0.5), -s * (1.35 + st * 0.3),
+      s * (0.45 + st * 0.55), -s * (1.2 + st * 0.35)
+    );
+    ctx.quadraticCurveTo(s * (0.55 + st * 0.3), -s * 0.5, s * 0.4, -s * 0.12);
+    ctx.closePath();
+    ctx.fill();
+
+    // Body — small and tilted.
+    ctx.fillStyle = hide;
+    ctx.beginPath();
+    ctx.ellipse(0, -s * 0.68, s * 0.28, s * 0.2, -0.5, 0, TAU);
+    ctx.fill();
+
+    // Back leg tucked under.
+    ctx.strokeStyle = dark;
+    ctx.lineWidth = s * 0.06;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(s * 0.08, -s * 0.5);
+    ctx.lineTo(s * 0.16, 0);
+    ctx.stroke();
+
+    // Near wing — the arm strut it stands on, plus its membrane.
+    const kx = -s * (0.28 + st * 0.5);
+    const ky = -s * st * 1.0;
+    ctx.fillStyle = vg(ctx, -s * 1.2, 0, "#bd975d", "#8f7040");
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.06, -s * 0.82);
+    ctx.lineTo(kx, ky);
+    ctx.quadraticCurveTo(s * (0.15 - st * 0.2), -s * (0.35 + st * 0.4), s * 0.35, -s * 0.15);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = dark;
+    ctx.lineWidth = s * 0.07;
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.06, -s * 0.82);
+    ctx.lineTo(kx, ky);
+    ctx.stroke();
+
+    // Neck + crested head with that long beak.
+    const hx = -s * 0.26;
+    const hy = -s * (1.24 - dip * 0.8);
+    ctx.strokeStyle = hide;
+    ctx.lineWidth = s * 0.11;
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.06, -s * 0.78);
+    ctx.quadraticCurveTo(-s * 0.2, -s * 1.0, hx, hy + s * 0.05);
+    ctx.stroke();
+
+    ctx.save();
+    ctx.translate(hx, hy);
+    ctx.rotate(-dip * 0.6);
+    ctx.fillStyle = hide;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, s * 0.13, s * 0.1, -0.1, 0, TAU);
+    ctx.fill();
+    // Beak.
+    ctx.fillStyle = "#d8b06a";
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.06, -s * 0.05);
+    ctx.lineTo(-s * 0.5, s * 0.04);
+    ctx.lineTo(-s * 0.05, s * 0.08);
+    ctx.closePath();
+    ctx.fill();
+    // Swept-back crest.
+    ctx.fillStyle = crest;
+    ctx.beginPath();
+    ctx.moveTo(s * 0.02, -s * 0.08);
+    ctx.quadraticCurveTo(s * 0.3, -s * 0.3, s * 0.42, -s * 0.22);
+    ctx.quadraticCurveTo(s * 0.24, -s * 0.1, s * 0.08, s * 0.0);
+    ctx.closePath();
+    ctx.fill();
+    eye(ctx, -s * 0.02, -s * 0.03, s * 0.035, blink);
+    ctx.restore();
+
+    ctx.restore();
   },
 
   // ---------------- trophies (achievement rewards) ----------------
@@ -1158,36 +1979,3 @@ const DRAW = {
     ctx.fill();
   },
 };
-
-// Generic four-legged-ish dino body used by raptor/stego/trike.
-function dino(ctx, x, y, s, { body, dark, neck = 0.4, head = 0.34, lowHead = false }) {
-  ctx.fillStyle = dark;
-  for (const lx of [-0.35, -0.1, 0.15, 0.4]) ctx.fillRect(x + lx * s - s * 0.05, y - s * 0.35, s * 0.1, s * 0.35);
-  ctx.fillStyle = body;
-  ctx.beginPath();
-  ctx.ellipse(x, y - s * 0.55, s * 0.55, s * 0.32, 0, 0, TAU);
-  ctx.fill();
-  // Tail.
-  ctx.strokeStyle = body;
-  ctx.lineWidth = s * 0.16;
-  ctx.lineCap = "round";
-  ctx.beginPath();
-  ctx.moveTo(x + s * 0.45, y - s * 0.55);
-  ctx.quadraticCurveTo(x + s * 0.95, y - s * 0.5, x + s * 1.05, y - s * 0.25);
-  ctx.stroke();
-  // Neck + head to the left.
-  const hy = lowHead ? y - s * 0.6 : y - s * 1.0;
-  ctx.lineWidth = s * 0.16;
-  ctx.beginPath();
-  ctx.moveTo(x - s * 0.45, y - s * 0.55);
-  ctx.lineTo(x - s * 0.75, hy);
-  ctx.stroke();
-  ctx.fillStyle = body;
-  ctx.beginPath();
-  ctx.ellipse(x - s * 0.8, hy, s * head * 0.6, s * head * 0.45, 0, 0, TAU);
-  ctx.fill();
-  ctx.fillStyle = "#1c2510";
-  ctx.beginPath();
-  ctx.arc(x - s * 0.88, hy - s * 0.04, s * 0.035, 0, TAU);
-  ctx.fill();
-}

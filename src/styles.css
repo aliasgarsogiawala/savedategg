@@ -1049,3 +1049,68 @@ body {
   .layout { flex-direction: column; }
   .leaderboard { width: 100%; max-height: 30vh; }
 }
+
+/* ---------- preserve toast (can't-afford feedback) ---------- */
+.preserve-toast {
+  position: absolute;
+  top: 76px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  font-weight: 900;
+  font-size: 14px;
+  color: #ffd9d0;
+  background: rgba(70, 18, 12, 0.92);
+  border: 2px solid var(--red);
+  padding: 8px 18px;
+  border-radius: 20px;
+  pointer-events: none;
+  animation: toastIn 0.25s ease-out;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+@keyframes toastIn {
+  from { transform: translateX(-50%) translateY(-10px) scale(0.9); opacity: 0; }
+  to { transform: translateX(-50%) translateY(0) scale(1); opacity: 1; }
+}
+.networth-deny { animation: denyShake 0.35s; border-color: var(--red); }
+@keyframes denyShake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-4px); }
+  50% { transform: translateX(4px); }
+  75% { transform: translateX(-3px); }
+}
+
+/* ---------- 3D flourishes ---------- */
+/* Modals swing in from a tilted plane instead of just fading. */
+.overlay { perspective: 900px; }
+.howto-card,
+.pause-card {
+  animation: cardIn 0.32s cubic-bezier(0.2, 1.4, 0.4, 1);
+  transform-origin: top center;
+}
+@keyframes cardIn {
+  from { transform: rotateX(-18deg) translateY(-18px); opacity: 0; }
+  to { transform: rotateX(0) translateY(0); opacity: 1; }
+}
+
+/* The menu egg floats with real depth: a ground shadow that grows and
+   shrinks against its bounce. */
+.menu-egg {
+  filter: drop-shadow(0 22px 10px rgba(0, 0, 0, 0.45));
+}
+
+/* Difficulty cards tilt toward the cursor. */
+.difficulty-picker { perspective: 700px; }
+.diff-btn { transform-style: preserve-3d; }
+.diff-btn:hover { transform: translateY(-3px) rotateX(9deg) scale(1.03); }
+
+/* Wave banner slams in from a tilted plane. */
+.play-area { perspective: 900px; }
+@keyframes waveIn {
+  from { transform: translate(-50%, -50%) scale(1.5) rotateX(38deg); opacity: 0; }
+  to { transform: translate(-50%, -50%) scale(1) rotateX(0); opacity: 1; }
+}
+
+/* Palette props pop toward you on hover. */
+.palette { perspective: 600px; }
+.pal-item:hover { transform: translateY(-4px) scale(1.08) rotateX(7deg); }

@@ -24,19 +24,40 @@ export default function Preserve({ netWorth, items, scenery = "jungle", achievem
   const [placing, setPlacing] = useState(null);
   const [hasSel, setHasSel] = useState(false);
   const [sceneryKey, setSceneryKey] = useState(scenery);
+  const [toast, setToast] = useState(null);
+  const toastTimer = useRef(null);
+
+  // The scene is created once, but App recreates these callbacks on every
+  // state change (offline mode closes over netWorth). Route through refs so
+  // the scene always calls the LATEST ones — otherwise each placement charges
+  // against the mount-time balance and only the last deduction sticks.
+  const onAddRef = useRef(onAdd);
+  const onSaveRef = useRef(onSave);
+  useEffect(() => {
+    onAddRef.current = onAdd;
+    onSaveRef.current = onSave;
+  });
 
   const unlocked = new Set(achievements);
   const canPlace = (d) => (d.unlock ? unlocked.has(d.unlock) : true);
+
+  const flash = (msg) => {
+    setToast(msg);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 1600);
+  };
 
   useEffect(() => {
     const sc = new PreserveScene(canvasRef.current, {
       items: initialItems.current,
       scenery,
       onPlace: (key) => {
-        const cost = decorByKey(key)?.cost ?? 0;
+        const d = decorByKey(key);
+        const cost = d?.cost ?? 0;
         // Trophies are free (cost 0) once unlocked — never blocked on funds.
         if (cost > 0 && dnaRef.current < cost) {
           sound.play("ui");
+          flash(`Not enough DNA — ${d.name} costs ${fmtMoney(cost)} 🧬`);
           return false;
         }
         dnaRef.current -= cost;
@@ -50,10 +71,32 @@ export default function Preserve({ netWorth, items, scenery = "jungle", achievem
     });
     sceneRef.current = sc;
     sc.start();
-    return () => sc.destroy();
+    return () => {
+      clearTimeout(toastTimer.current);
+      sc.destroy();
+    };
     // Mount once — the scene owns its own item list from here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Esc backs out one layer at a time: placement → selection → the preserve.
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key !== "Escape") return;
+      if (placing) {
+        setPlacing(null);
+        sceneRef.current?.setPlacing(null);
+      } else if (hasSel) {
+        sceneRef.current?.clearSelection();
+        setHasSel(false);
+      } else {
+        onClose?.();
+      }
+      sound.play("ui");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [placing, hasSel, onClose]);
 
   const pick = (key) => {
     const next = placing === key ? null : key;
@@ -93,7 +136,7 @@ export default function Preserve({ netWorth, items, scenery = "jungle", achievem
             </button>
           ))}
         </div>
-        <div className={`networth ${dna < 0 ? "networth-broke" : ""}`}>🧬 {fmtMoney(dna)}</div>
+        <div className={`networth ${dna < 0 ? "networth-broke" : ""} ${toast ? "networth-deny" : ""}`}>🧬 {fmtMoney(dna)}</div>
         <div className="preserve-actions">
           <button className="btn-ghost" disabled={!hasSel} onClick={del}>
             🗑 Delete
@@ -146,11 +189,13 @@ export default function Preserve({ netWorth, items, scenery = "jungle", achievem
         ))}
       </div>
 
+      {toast && <div className="preserve-toast">{toast}</div>}
+
       <div className="preserve-hint">
         {placing
-          ? "Click to place · pick again to cancel"
+          ? "Click to place · Esc or pick again to cancel"
           : hasSel
-            ? "Drag to move · Delete to remove"
+            ? "Drag to move · Delete to remove · Esc to deselect"
             : "Dinos are alive — keep 💧 water + food (🌿 plants / 🍖 meat) nearby or they'll go hungry"}
       </div>
     </div>
